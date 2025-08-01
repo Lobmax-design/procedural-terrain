@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Simple 3D Plane (Solid Material)</title>
+    <style>
+        body { margin: 0; overflow: hidden; }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <script src="hydraulicErosion.js"></script>
+    <div style="position:fixed;top:20px;left:20px;z-index:10;background:#222;padding:12px 20px;border-radius:8px;box-shadow:0 2px 8px #0007;">
+        <button id="newNoiseBtn" style="padding:8px 16px;border:none;border-radius:4px;background:#f59e42;color:#fff;font-weight:bold;cursor:pointer;">New Terrain</button>
+    </div>
+    <!-- Simple Perlin Noise implementation -->
+    <script>
+    // --- Hydraulic Erosion Simulation ---
+    function runHydraulicErosion(vertices, segments, iterations = 60, rainAmount = 0.8, evaporation = 0.05, sedimentCapacity = 2.5, minSlope = 0.01) {
+        // 2D arrays for water and sediment
+        const size = segments + 1;
+        const water = new Float32Array(size * size);
+        const sediment = new Float32Array(size * size);
+        // Helper to get index
+        function idx(x, y) { return y * size + x; }
+        // Main erosion loop
+        for (let iter = 0; iter < iterations; iter++) {
+            // 1. Rain: add water everywhere
+            for (let i = 0; i < water.length; i++) water[i] += rainAmount * Math.random();
+            // 2. Flow: move water and sediment downhill
+            for (let y = 1; y < size - 1; y++) {
+                for (let x = 1; x < size - 1; x++) {
+                    const i = idx(x, y);
+                    // Get height and water
+                    let h = vertices.getZ(i);
+                    let w = water[i];
+                    let s = sediment[i];
+                    // Find lowest neighbor
+                    let lowest = h + w;
+                    let lx = x, ly = y;
+                    for (let dy = -1; dy <= 1; dy++) {
+                        for (let dx = -1; dx <= 1; dx++) {
+                            if (dx === 0 && dy === 0) continue;
+                            const ni = idx(x + dx, y + dy);
+                            let nh = vertices.getZ(ni) + water[ni];
+                            if (nh < lowest) {
+                                lowest = nh;
+                                lx = x + dx;
+                                ly = y + dy;
+                            }
+                        }
+                    }
+                    // If slope is steep enough, flow water and sediment
+                    let slope = (h + w) - lowest;
+                    if (slope > minSlope) {
+                        let flow = slope * 0.5;
+                        let ni = idx(lx, ly);
+                        water[i] -= flow;
+                        water[ni] += flow;
+                        // Move sediment
+                        let carry = Math.min(s, flow * sedimentCapacity);
+                        sediment[i] -= carry;
+                        sediment[ni] += carry;
+                        // Erode terrain if carrying capacity not met
+                        if (carry < flow * sedimentCapacity) {
+                            let erode = (flow * sedimentCapacity - carry) * 0.2;
+                            vertices.setZ(i, vertices.getZ(i) - erode);
+                            sediment[i] += erode;
+                        }
+                    }
+                }
+            }
+            // 3. Evaporation: remove water, deposit sediment
+            for (let i = 0; i < water.length; i++) {
+                if (water[i] > 0) {
+                    water[i] *= (1 - evaporation);
+                    vertices.setZ(i, vertices.getZ(i) + sediment[i]);
+                    sediment[i] = 0;
+                }
+            }
+        }
+        vertices.needsUpdate = true;
+    }
+    // Simple Worley noise (cellular noise) implementation for rocky details
+    // Returns the distance to the nearest feature point
+    function worleyNoise(x, y, cellSize = 60, seed = 0) {
+        // Deterministic pseudo-random feature points per cell
+        function rand2D(ix, iy) {
+            let s = Math.sin(ix * 127.1 + iy * 311.7 + seed) * 43758.5453;
+            return s - Math.floor(s);
+        }
+        let minDist = Infinity;
+        let px = x / cellSize;
+        let py = y / cellSize;
+        let ix = Math.floor(px);
+        let iy = Math.floor(py);
+        for (let dx = -1; dx <= 1; dx++) {
+            for (let dy = -1; dy <= 1; dy++) {
+                let fx = ix + dx + rand2D(ix + dx, iy + dy);
+                let fy = iy + dy + rand2D(ix + dx + 100, iy + dy + 100);
+                let dist = Math.hypot(px - fx, py - fy);
+                if (dist < minDist) minDist = dist;
+            }
+        }
+        return minDist;
+    }
+    // Simplex Noise implementation (public domain, adapted from Jonas Wagner)
+    // https://github.com/jwagner/simplex-noise.js (minified, public domain)
+    class SimplexNoise {
+        constructor(r) {
+            if (!r) r = Math;
+            this.p = new Uint8Array(256);
+            for (let i = 0; i < 256; i++) this.p[i] = i;
+            for (let i = 255; i > 0; i--) {
+                let n = Math.floor((i + 1) * r.random());
+                let q = this.p[i];
+                this.p[i] = this.p[n];
+                this.p[n] = q;
+            }
+            this.perm = new Uint8Array(512);
+            for (let i = 0; i < 512; i++) this.perm[i] = this.p[i & 255];
+        }
+        dot(g, x, y) { return g[0] * x + g[1] * y; }
+        noise2D(xin, yin) {
+            const grad3 = [
+                [1,1],[-1,1],[1,-1],[-1,-1],
+                [1,0],[-1,0],[1,0],[-1,0],
+                [0,1],[0,-1],[0,1],[0,-1]
+            ];
+            let perm = this.perm;
+            let F2 = 0.5 * (Math.sqrt(3) - 1);
+            let G2 = (3 - Math.sqrt(3)) / 6;
+            let n0 = 0, n1 = 0, n2 = 0;
+            let s = (xin + yin) * F2;
+            let i = Math.floor(xin + s);
+            let j = Math.floor(yin + s);
+            let t = (i + j) * G2;
+            let X0 = i - t;
+            let Y0 = j - t;
+            let x0 = xin - X0;
+            let y0 = yin - Y0;
+            let i1, j1;
+            if (x0 > y0) { i1 = 1; j1 = 0; } else { i1 = 0; j1 = 1; }
+            let x1 = x0 - i1 + G2;
+            let y1 = y0 - j1 + G2;
+            let x2 = x0 - 1 + 2 * G2;
+            let y2 = y0 - 1 + 2 * G2;
+            let ii = i & 255;
+            let jj = j & 255;
+            let gi0 = perm[ii + perm[jj]] % 12;
+            let gi1 = perm[ii + i1 + perm[jj + j1]] % 12;
+            let gi2 = perm[ii + 1 + perm[jj + 1]] % 12;
+            let t0 = 0.5 - x0 * x0 - y0 * y0;
+            if (t0 >= 0) {
+                t0 *= t0;
+                n0 = t0 * t0 * this.dot(grad3[gi0], x0, y0);
+            }
+            let t1 = 0.5 - x1 * x1 - y1 * y1;
+            if (t1 >= 0) {
+                t1 *= t1;
+                n1 = t1 * t1 * this.dot(grad3[gi1], x1, y1);
+            }
+            let t2 = 0.5 - x2 * x2 - y2 * y2;
+            if (t2 >= 0) {
+                t2 *= t2;
+                n2 = t2 * t2 * this.dot(grad3[gi2], x2, y2);
+            }
+            return 70 * (n0 + n1 + n2);
+        }
+    }
+    let simplex = new SimplexNoise();
+    </script>
+
+    <script>
+        // --- Scene, Camera, and Renderer Setup ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x111111); // Dark background
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 800, 1800); // Move camera higher and farther back
+        camera.near = 0.1;
+        camera.far = 10000; // Increase far clipping plane for very large terrain
+        camera.updateProjectionMatrix();
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // --- Controls ---
+        // Allows you to orbit the camera with the mouse
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true; // Adds a smooth deceleration effect
+        controls.maxDistance = 3000; // Allow zooming out far enough
+
+        // --- Lighting ---
+        // Add some ambient light to see the plane from all angles
+        const ambientLight = new THREE.AmbientLight(0xcccccc, 1); // A bit brighter ambient light
+        ambientLight.intensity = 1; // Much less ambient light
+        scene.add(ambientLight);
+
+        // Add a directional light for highlights and shadows
+        // Natural sunlight (DirectionalLight with warm color, shadow enabled)
+        const sunlight = new THREE.DirectionalLight(0xfff7e0, 2.2); // Warm sunlight color
+        sunlight.intensity = 1; // Much less sunlight
+        sunlight.position.set(-15, 30, 20); // High and to the side
+        sunlight.castShadow = true;
+        sunlight.shadow.mapSize.width = 2048;
+        sunlight.shadow.mapSize.height = 2048;
+        sunlight.shadow.camera.near = 1;
+        sunlight.shadow.camera.far = 100;
+        sunlight.shadow.camera.left = -15;
+        sunlight.shadow.camera.right = 15;
+        sunlight.shadow.camera.top = 15;
+        sunlight.shadow.camera.bottom = -15;
+        scene.add(sunlight);
+        // Add a second, softer fill light from below for underside illumination
+        const bottomLight = new THREE.DirectionalLight(0xffffff, 0.1);
+        bottomLight.intensity = 0.9; // Even less fill light
+        bottomLight.position.set(0, -10, 0);
+        scene.add(bottomLight);
+
+        // --- Terrain Generation Function ---
+let planeMesh;
+function generateFlatPlane() {
+    if (planeMesh) {
+        scene.remove(planeMesh);
+        planeMesh.geometry.dispose();
+        planeMesh.material.dispose();
+        planeMesh = null;
+    }
+    // Re-seed Simplex noise for new terrain
+    simplex = new SimplexNoise();
+    const segments = 100;
+    const planeGeometry = new THREE.PlaneGeometry(1000, 1000, segments, segments);
+    const vertices = planeGeometry.attributes.position;
+    // Improved domain warping and fractal noise parameters
+    // Add more randomness by randomizing noise parameters each terrain
+    const scale = 0.003 + Math.random() * 0.003;
+    const amplitude = 18 + Math.random() * 10;
+    const warpStrength = 8 + Math.random() * 8;
+    const octaves = 8 + Math.floor(Math.random() * 3); // More octaves for finer detail
+    const persistence = 0.4 + Math.random() * 0.2;
+    // Worley noise parameters
+    const worleyCellSize = 400 + Math.random() * 400;
+    const worleyStrength = 50 + Math.random() * 40;
+    // Valley noise parameters
+    const valleyScale = 0.0015 + Math.random() * 0.002;
+    const valleyDepth = 50 + Math.random() * 30;
+    // Random seeds for valley and domain warping
+    const valleySeedX = Math.random() * 10000;
+    const valleySeedY = Math.random() * 10000;
+    const warpSeedX = Math.random() * 10000;
+    const warpSeedY = Math.random() * 10000;
+    for (let i = 0; i < vertices.count; i++) {
+        let x = vertices.getX(i);
+        let y = vertices.getY(i);
+        // Domain warping: offset input coordinates by additional noise
+        let wx = x + simplex.noise2D((x + warpSeedX) * scale * 2, (y + warpSeedY) * scale * 2) * warpStrength;
+        let wy = y + simplex.noise2D((x + 1000 + warpSeedX) * scale * 2, (y + 1000 + warpSeedY) * scale * 2) * warpStrength;
+        // Fractal (multi-octave) noise
+        let freq = 1, amp = 1, sum = 0, norm = 0;
+        for (let o = 0; o < octaves; o++) {
+            sum += simplex.noise2D(wx * scale * freq, wy * scale * freq) * amp;
+            norm += amp;
+            freq *= 2;
+            amp *= persistence;
+        }
+        // Ridged noise for sharp ridges and valleys
+        let ridgedSum = 0, ridgedNorm = 0, ridgedFreq = 1, ridgedAmp = 1;
+        for (let o = 0; o < 6; o++) {
+            let n = simplex.noise2D(wx * scale * ridgedFreq, wy * scale * ridgedFreq);
+            n = 1 - Math.abs(n); // Ridged profile
+            ridgedSum += n * ridgedAmp;
+            ridgedNorm += ridgedAmp;
+            ridgedFreq *= 2;
+            ridgedAmp *= 0.5;
+        }
+        let ridged = (ridgedSum / ridgedNorm) * amplitude * 0.7;
+        let z = (sum / norm) * amplitude + ridged;
+        // Worley noise for rocky details
+        let worley = worleyNoise(wx, wy, worleyCellSize);
+        worley = Math.pow(1 - Math.min(1, worley), 2.5);
+        z += worley * worleyStrength;
+        // Valley structure: subtract a wide, smooth noise to create a depression
+        let valley = simplex.noise2D((x + valleySeedX) * valleyScale, (y + valleySeedY) * valleyScale);
+        valley = Math.abs(valley); // Make valley always downward
+        z -= valley * valleyDepth;
+        vertices.setZ(i, z);
+    }
+    planeGeometry.computeVertexNormals();
+    const planeMaterial = new THREE.MeshStandardMaterial({
+        color: 0x888888, // Gray color
+        roughness: 0.7,
+        metalness: 0.1
+    });
+    planeMesh = new THREE.Mesh(planeGeometry, planeMaterial);
+    planeMesh.rotation.x = -Math.PI / 2;
+    scene.add(planeMesh);
+}
+
+        // --- Animation Loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+        // --- Button Event Listener ---
+        document.getElementById('newNoiseBtn').onclick = () => generateFlatPlane();
+        // --- Initial Terrain ---
+        generateFlatPlane();
+        animate();
+    </script>
+</body>
+</html>
